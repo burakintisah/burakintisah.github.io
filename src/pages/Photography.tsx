@@ -1,58 +1,62 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import AnimatedSection from '../components/AnimatedSection';
+import Lightbox from '../components/Lightbox';
 import { createPhotoManifest, Photo, getWebpUrl } from '../utils/photoLoader';
 import { PHOTO_MANIFEST } from '../data/photoManifest';
+
+// Masonry grid tuning: the grid uses tiny 4px rows and each card spans as many
+// rows as its aspect ratio needs; `grid-auto-flow: dense` back-fills the holes.
+const ROW_UNIT = 4;
+const GAP = 16;
+const DEFAULT_RATIO = 1; // height / width until the image has loaded
+const MIN_RATIO = 0.66;
+const MAX_RATIO = 1.5;
+
+const getRowSpan = (photo: Photo, ratio: number | undefined, colWidth: number, colCount: number): number => {
+  const isWide = Boolean(photo.wide) && colCount > 1;
+  const width = isWide ? colWidth * 2 + GAP : colWidth;
+  const r = ratio ?? DEFAULT_RATIO;
+  // Wide photos keep their exact ratio (uncropped); others are clamped like before
+  const clamped = isWide ? r : Math.min(Math.max(r, MIN_RATIO), MAX_RATIO);
+  return Math.max(1, Math.round((width * clamped + GAP) / ROW_UNIT));
+};
 
 // Photo card component - displays image only, no names or tags
 const PhotoCard: React.FC<{
   photo: Photo;
-}> = ({ photo }) => {
+  onRatio: (id: number, ratio: number) => void;
+  onOpen: () => void;
+}> = ({ photo, onRatio, onOpen }) => {
   const [imageLoaded, setImageLoaded] = useState(false);
   const [imageError, setImageError] = useState(false);
-  const [imageDimensions, setImageDimensions] = useState<{ width: number; height: number } | null>(null);
 
   const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
     const img = e.currentTarget;
-    setImageDimensions({
-      width: img.naturalWidth,
-      height: img.naturalHeight
-    });
+    if (img.naturalWidth > 0) {
+      onRatio(photo.id, img.naturalHeight / img.naturalWidth);
+    }
     setImageLoaded(true);
   };
 
-  const handleImageError = () => {
-    setImageError(true);
-  };
-
-  const calculateHeight = () => {
-    if (!imageDimensions) return 300;
-
-    const aspectRatio = imageDimensions.height / imageDimensions.width;
-    const baseWidth = 300;
-    const calculatedHeight = baseWidth * aspectRatio;
-
-    return Math.min(Math.max(calculatedHeight, 200), 400);
-  };
-
-  const cardHeight = imageLoaded ? calculateHeight() : 300;
-  const isWide = Boolean(photo.wide);
-
   return (
-    <div
-      className="relative overflow-hidden rounded-xl group transition-all duration-300 hover:shadow-card-hover"
-      style={isWide ? undefined : { height: `${cardHeight}px` }}
+    <button
+      type="button"
+      onClick={onOpen}
+      disabled={imageError}
+      aria-label={`Open photo: ${photo.alt}`}
+      className="relative block w-full h-full overflow-hidden rounded-xl group cursor-zoom-in transition-all duration-300 hover:shadow-card-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-default"
     >
       {/* Loading skeleton */}
       {!imageLoaded && !imageError && (
-        <div className={`w-full bg-gradient-to-r from-gray-200 via-gray-100 to-gray-200 dark:from-gray-700 dark:via-gray-800 dark:to-gray-700 relative overflow-hidden rounded-xl ${isWide ? 'aspect-video' : 'h-full'}`}>
+        <div className="absolute inset-0 bg-gradient-to-r from-gray-200 via-gray-100 to-gray-200 dark:from-gray-700 dark:via-gray-800 dark:to-gray-700 overflow-hidden">
           <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/10 to-transparent animate-shimmer" />
         </div>
       )}
 
       {/* Error state */}
       {imageError && (
-        <div className="w-full h-full bg-gray-100 dark:bg-gray-800 flex items-center justify-center rounded-xl">
+        <div className="w-full h-full bg-gray-100 dark:bg-gray-800 flex items-center justify-center">
           <div className="text-center">
             <div className="text-gray-300 dark:text-gray-600 text-4xl mb-2">📷</div>
             <div className="text-gray-400 dark:text-gray-500 text-xs">
@@ -73,19 +77,15 @@ const PhotoCard: React.FC<{
             alt={photo.alt}
             loading="lazy"
             decoding="async"
-            className={`w-full transition-all duration-500 group-hover:scale-105 ${
-              isWide ? 'h-auto object-contain' : 'h-full object-cover'
-            } ${imageLoaded ? 'opacity-100' : 'opacity-0'}`}
+            className={`w-full h-full object-cover transition-all duration-500 group-hover:scale-105 ${
+              imageLoaded ? 'opacity-100' : 'opacity-0'
+            }`}
             onLoad={handleImageLoad}
-            onError={handleImageError}
-            style={{
-              imageRendering: 'auto',
-              filter: imageLoaded ? 'none' : 'blur(5px)'
-            }}
+            onError={() => setImageError(true)}
           />
         </picture>
       )}
-    </div>
+    </button>
   );
 };
 
@@ -147,6 +147,36 @@ const Photography: React.FC = () => {
     }
   }, [activeFilter, setSearchParams]);
 
+  // Masonry measurements: read the real column width/count from the grid
+  const gridRef = useRef<HTMLDivElement>(null);
+  const [grid, setGrid] = useState({ colWidth: 300, colCount: 4 });
+  const [ratios, setRatios] = useState<Record<number, number>>({});
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    const el = gridRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const tracks = getComputedStyle(el).gridTemplateColumns.split(' ').filter(Boolean);
+      const colWidth = parseFloat(tracks[0]);
+      if (!Number.isNaN(colWidth)) {
+        setGrid({ colWidth, colCount: tracks.length });
+      }
+    };
+
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const handleRatio = useCallback((id: number, ratio: number) => {
+    setRatios(prev => (prev[id] === ratio ? prev : { ...prev, [id]: ratio }));
+  }, []);
+
+  const closeLightbox = useCallback(() => setLightboxIndex(null), []);
+
   // Clear filter
   const clearFilter = useCallback(() => {
     setSearchParams({});
@@ -202,16 +232,29 @@ const Photography: React.FC = () => {
           </div>
         </AnimatedSection>
 
-        {/* Photo gallery */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {/* Photo gallery (masonry) */}
+        <div
+          ref={gridRef}
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-4"
+          style={{ gridAutoRows: `${ROW_UNIT}px`, gridAutoFlow: 'row dense' }}
+        >
           {displayedPhotos.map((photo, index) => (
-            <AnimatedSection
+            <div
               key={`${activeFilter}-${photo.id}`}
-              delay={index * 0.05}
               className={photo.wide ? 'sm:col-span-2' : undefined}
+              style={{
+                gridRowEnd: `span ${getRowSpan(photo, ratios[photo.id], grid.colWidth, grid.colCount)}`,
+                paddingBottom: `${GAP}px`,
+              }}
             >
-              <PhotoCard photo={photo} />
-            </AnimatedSection>
+              <AnimatedSection delay={Math.min(index, 12) * 0.05} className="h-full">
+                <PhotoCard
+                  photo={photo}
+                  onRatio={handleRatio}
+                  onOpen={() => setLightboxIndex(index)}
+                />
+              </AnimatedSection>
+            </div>
           ))}
         </div>
 
@@ -233,6 +276,13 @@ const Photography: React.FC = () => {
           </AnimatedSection>
         )}
       </div>
+
+      <Lightbox
+        photos={displayedPhotos}
+        index={lightboxIndex}
+        onClose={closeLightbox}
+        onNavigate={setLightboxIndex}
+      />
     </div>
   );
 };
